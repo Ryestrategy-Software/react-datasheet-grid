@@ -101,11 +101,13 @@ export const DataSheetGrid = React.memo(
       ref: React.ForwardedRef<DataSheetGridRef>
     ): React.ReactElement => {
       const lastEditingCellRef = useRef<Cell | null>(null)
+      const lastMouseDownCellRef = useRef<Cell | null>(null)
       const disableContextMenu = disableContextMenuRaw || lockRows
       const columns = useColumns(rawColumns, gutterColumn, stickyRightColumn)
       const hasStickyRightColumn = Boolean(stickyRightColumn)
       const innerRef = useRef<HTMLDivElement>(null)
       const outerRef = useRef<HTMLDivElement>(null)
+      const scrollbarEditorRef = useRef<HTMLElement | null>(null)
       const beforeTabIndexRef = useRef<HTMLDivElement>(null)
       const afterTabIndexRef = useRef<HTMLDivElement>(null)
       // ponytail: only the first data column can freeze; extend the API when more pinned columns are needed.
@@ -174,9 +176,7 @@ export const DataSheetGrid = React.memo(
           const innerRect = innerRef.current?.getBoundingClientRect()
           if (!innerRect) return
           const y = mouseEvent.clientY - innerRect.top
-          // Estimate row index
-          let rowHeightNum = typeof rowHeight === 'number' ? rowHeight : 20
-          let rowIndex = Math.floor((y - headerRowHeight) / rowHeightNum)
+          const rowIndex = getRowIndex(y - headerRowHeight)
           if (rowIndex < 0 || rowIndex >= data.length) return
           setContextMenu({
             x: mouseEvent.clientX,
@@ -209,7 +209,7 @@ export const DataSheetGrid = React.memo(
         }
         window.addEventListener('dsg-row-contextmenu', handler)
         return () => window.removeEventListener('dsg-row-contextmenu', handler)
-      }, [data.length, headerRowHeight, rowHeight])
+      }, [data, getRowIndex, headerRowHeight, onOpenLineInEditor])
 
       // True when the active cell is being edited
       const [editing, setEditing] = useState(false)
@@ -283,8 +283,11 @@ export const DataSheetGrid = React.memo(
 
       // Blur any element on focusing the grid
       useEffect(() => {
-        if (activeCell !== null) {
-          ;(document.activeElement as HTMLElement).blur()
+        const focused = document.activeElement as HTMLElement
+        const cellEditor = innerRef.current?.contains(focused) &&
+          focused.closest('.dsg-cell:not(.dsg-cell-header)')
+        if (activeCell !== null && !cellEditor) {
+          focused.blur()
           window.getSelection()?.removeAllRanges()
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1075,11 +1078,20 @@ export const DataSheetGrid = React.memo(
 
     const onMouseDown = useCallback(
       (event: MouseEvent) => {
+        scrollbarEditorRef.current = null
         if (contextMenu && contextMenuItems.length) {
           return
         }
         // Native scrollbar presses target the container, not a cell or an outside control.
         if (event.target === outerRef.current) {
+          const focusedElement = document.activeElement
+          if (
+            editing &&
+            focusedElement instanceof HTMLElement &&
+            innerRef.current?.contains(focusedElement)
+          ) {
+            scrollbarEditorRef.current = focusedElement
+          }
           return
         }
 
@@ -1088,9 +1100,14 @@ export const DataSheetGrid = React.memo(
         const clickInside =
           innerRef.current?.contains(event.target as Node) || false
 
+        // A row can resize after the first press. A double-click still belongs
+        // to that original cell, even if another row moves under the pointer.
         const cursorIndex = clickInside
-          ? getCursorIndex(event, true, true)
+          ? event.detail > 1 && lastMouseDownCellRef.current
+            ? lastMouseDownCellRef.current
+            : getCursorIndex(event, true, true)
           : null
+        lastMouseDownCellRef.current = cursorIndex
 
         if (
           !clickInside &&
@@ -1199,11 +1216,22 @@ export const DataSheetGrid = React.memo(
           )
         }
 
-        if (clickOnActiveCell && !rightClick) {
-          lastEditingCellRef.current = activeCell
-        }
+        const editOnFirstClick =
+          cursorIndex &&
+          event.button === 0 &&
+          !event.shiftKey &&
+          cursorIndex.row >= 0 &&
+          cursorIndex.col >= 0 &&
+          !clickOnStickyRightColumn &&
+          columns[cursorIndex.col + 1].editOnClick &&
+          !isCellDisabled(cursorIndex)
+        const editCell =
+          !rightClick && (clickOnActiveCell || editOnFirstClick)
+            ? cursorIndex
+            : null
+        if (editCell) lastEditingCellRef.current = editCell
 
-        setEditing(Boolean(clickOnActiveCell && !rightClick))
+        setEditing(editCell !== null)
         setSelectionMode(
           cursorIndex && !rightClick
             ? {
@@ -1299,6 +1327,17 @@ export const DataSheetGrid = React.memo(
     useDocumentEventListener('mousedown', onMouseDown)
 
     const onMouseUp = useCallback(() => {
+      const scrollbarEditor = scrollbarEditorRef.current
+      scrollbarEditorRef.current = null
+      if (
+        editing &&
+        scrollbarEditor?.isConnected &&
+        innerRef.current?.contains(scrollbarEditor)
+      ) {
+        // Let the native scrollbar drag finish, then restore keyboard editing
+        // without scrolling back to the pinned, potentially offscreen editor.
+        scrollbarEditor.focus({ preventScroll: true })
+      }
       if (expandingSelectionFromRowIndex !== null) {
         if (expandSelectionRowsCount > 0 && activeCell) {
           let copyData: Array<Array<string>> = []
@@ -1403,6 +1442,7 @@ export const DataSheetGrid = React.memo(
         active: false,
       })
     }, [
+      editing,
       expandingSelectionFromRowIndex,
       setSelectionMode,
       expandSelectionRowsCount,
@@ -1768,31 +1808,45 @@ export const DataSheetGrid = React.memo(
           {
             type: 'PASTE',
             action: async (): Promise<void> => {
-              if (navigator.clipboard.read !== undefined) {
-                const items = await navigator.clipboard.read()
-                items.forEach(async (item) => {
-                  let pasteData = [['']]
-                  if (item.types.includes('text/html')) {
-                    const htmlTextData = await item.getType('text/html')
-                    pasteData = parseTextHtmlData(await htmlTextData.text())
-                  } else if (item.types.includes('text/plain')) {
-                    const plainTextData = await item.getType('text/plain')
-                    pasteData = parseTextPlainData(await plainTextData.text())
-                  } else if (item.types.includes('text')) {
-                    const htmlTextData = await item.getType('text')
-                    pasteData = parseTextHtmlData(await htmlTextData.text())
-                  }
-                  applyPasteDataToDatasheet(pasteData)
-                })
-              } else if (navigator.clipboard.readText !== undefined) {
-                const text = await navigator.clipboard.readText()
-                applyPasteDataToDatasheet(parseTextPlainData(text))
-              } else {
-                alert(
-                  'This action is unavailable in your browser, but you can still use Ctrl+V for paste'
-                )
-              }
               setContextMenu(null)
+              const clipboard = navigator.clipboard
+              let pasteData: string[][][] | undefined
+
+              try {
+                if (clipboard?.read) {
+                  const items = await clipboard.read()
+                  pasteData = await Promise.all(
+                    items.map(async (item) => {
+                      if (item.types.includes('text/html')) {
+                        const html = await item.getType('text/html')
+                        return parseTextHtmlData(await html.text())
+                      }
+                      if (item.types.includes('text/plain')) {
+                        const text = await item.getType('text/plain')
+                        return parseTextPlainData(await text.text())
+                      }
+                      if (item.types.includes('text')) {
+                        const html = await item.getType('text')
+                        return parseTextHtmlData(await html.text())
+                      }
+                      return [['']]
+                    })
+                  )
+                } else if (clipboard?.readText) {
+                  pasteData = [parseTextPlainData(await clipboard.readText())]
+                }
+              } catch {
+                // Browsers can deny programmatic reads even when the API is available.
+              }
+
+              if (!pasteData) {
+                alert(
+                  'Could not read the clipboard. Press Ctrl+V or Cmd+V to paste.'
+                )
+                return
+              }
+
+              pasteData.forEach(applyPasteDataToDatasheet)
             },
           }
         )
