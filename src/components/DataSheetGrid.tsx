@@ -1808,31 +1808,45 @@ export const DataSheetGrid = React.memo(
           {
             type: 'PASTE',
             action: async (): Promise<void> => {
-              if (navigator.clipboard.read !== undefined) {
-                const items = await navigator.clipboard.read()
-                items.forEach(async (item) => {
-                  let pasteData = [['']]
-                  if (item.types.includes('text/html')) {
-                    const htmlTextData = await item.getType('text/html')
-                    pasteData = parseTextHtmlData(await htmlTextData.text())
-                  } else if (item.types.includes('text/plain')) {
-                    const plainTextData = await item.getType('text/plain')
-                    pasteData = parseTextPlainData(await plainTextData.text())
-                  } else if (item.types.includes('text')) {
-                    const htmlTextData = await item.getType('text')
-                    pasteData = parseTextHtmlData(await htmlTextData.text())
-                  }
-                  applyPasteDataToDatasheet(pasteData)
-                })
-              } else if (navigator.clipboard.readText !== undefined) {
-                const text = await navigator.clipboard.readText()
-                applyPasteDataToDatasheet(parseTextPlainData(text))
-              } else {
-                alert(
-                  'This action is unavailable in your browser, but you can still use Ctrl+V for paste'
-                )
-              }
               setContextMenu(null)
+              const clipboard = navigator.clipboard
+              let pasteData: string[][][] | undefined
+
+              try {
+                if (clipboard?.read) {
+                  const items = await clipboard.read()
+                  pasteData = await Promise.all(
+                    items.map(async (item) => {
+                      if (item.types.includes('text/html')) {
+                        const html = await item.getType('text/html')
+                        return parseTextHtmlData(await html.text())
+                      }
+                      if (item.types.includes('text/plain')) {
+                        const text = await item.getType('text/plain')
+                        return parseTextPlainData(await text.text())
+                      }
+                      if (item.types.includes('text')) {
+                        const html = await item.getType('text')
+                        return parseTextHtmlData(await html.text())
+                      }
+                      return [['']]
+                    })
+                  )
+                } else if (clipboard?.readText) {
+                  pasteData = [parseTextPlainData(await clipboard.readText())]
+                }
+              } catch {
+                // Browsers can deny programmatic reads even when the API is available.
+              }
+
+              if (!pasteData) {
+                alert(
+                  'Could not read the clipboard. Press Ctrl+V or Cmd+V to paste.'
+                )
+                return
+              }
+
+              pasteData.forEach(applyPasteDataToDatasheet)
             },
           }
         )
